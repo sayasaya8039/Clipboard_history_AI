@@ -4,6 +4,7 @@
 コピーした内容を自動でカテゴリ分けして保存するアプリケーション
 """
 import sys
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
@@ -18,7 +19,22 @@ from datetime import datetime
 from config import APP_NAME, RESOURCES_DIR, STORAGE_DIR
 from database import init_database, get_setting
 from clipboard_monitor import ClipboardMonitor
-from foreground_tracker import ForegroundTracker, activate_window, window_title
+from foreground_tracker import (
+    ForegroundTracker,
+    PasteTarget,
+    activate_window,
+    clipboard_sequence,
+    current_focus_and_menu,
+    focus_is_ready,
+    foreground_window,
+    modifier_keys_down,
+    restore_child_focus,
+    send_paste,
+    target_is_foreground,
+    target_is_valid,
+    window_class,
+    window_title,
+)
 from startup import is_startup_launch, set_launch_at_startup_enabled
 from ui.styles import get_stylesheet, is_dark_mode
 from ui.tray_icon import TrayIcon
@@ -26,11 +42,16 @@ from ui.main_window import MainWindow
 from ui.settings_dialog import SettingsDialog
 
 
+_PASTE_RETRY_MS = 25
+_PASTE_TIMEOUT_SECONDS = 1.5
+
+
 class Application:
     """アプリケーションクラス"""
 
     def __init__(self):
         self._started_from_startup = is_startup_launch(sys.argv[1:])
+        self._paste_pending = False
 
         # QApplication作成
         self.app = QApplication(sys.argv)
@@ -129,48 +150,91 @@ class Application:
 
     def _on_copy_requested(self, content_type: str, content: str, image_path: str) -> None:
         """コピーリクエスト時"""
-        self.monitor.copy_to_clipboard(content_type, content, image_path)
+        if not self._paste_pending:
+            self.monitor.copy_to_clipboard(content_type, content, image_path)
 
     def _on_paste_requested(self, content_type: str, content: str, image_path: str) -> None:
-        """貼り付けリクエスト時: クリップボードにコピーし、直前のアプリに Ctrl+V を送信。"""
-        target_hwnd = int(getattr(self.foreground_tracker, "last_other_hwnd", 0) or 0)
+        """貼り付け先を前面に戻し、入力の確認後に Ctrl+V を送る。"""
+        if sys.platform != "win32" or self._paste_pending:
+            return
+        target = self.foreground_tracker.last_target
+        if target is None or not target_is_valid(target):
+            self._paste_log("paste skipped: no valid target")
+            return
         self._paste_log(
-            f"paste_request content_type={content_type} "
-            f"target_hwnd=0x{target_hwnd:x} title={window_title(target_hwnd)!r}"
+            f"paste_request content_type={content_type} target_hwnd=0x{target.hwnd:x} "
+            f"class={window_class(target.hwnd)!r} title={window_title(target.hwnd)!r} "
+            f"remembered_focus_class={window_class(target.focus_hwnd)!r}"
         )
-
-        was_visible = self.main_window.isVisible()
-        if was_visible:
-            self.main_window.hide()
 
         if not self.monitor.copy_to_clipboard(content_type, content, image_path):
-            self._paste_log("clipboard copy failed — abort")
-            if was_visible:
-                self.main_window.show()
+            self._paste_log("clipboard copy failed")
             return
 
-        # 対象ウィンドウへフォーカスを戻してから Ctrl+V を送る
-        QTimer.singleShot(100, lambda: self._restore_and_paste(target_hwnd))
+        self._paste_pending = True
+        sequence = clipboard_sequence()
+        deadline = time.monotonic() + _PASTE_TIMEOUT_SECONDS
+        activated = activate_window(target)
+        self._paste_log(f"activation_requested accepted={activated}")
+        self._wait_for_paste_target(target, sequence, deadline)
 
-    def _restore_and_paste(self, target_hwnd: int) -> None:
-        """対象ウィンドウを前面化して Ctrl+V を送出する。"""
-        activated = False
-        if target_hwnd:
-            activated = activate_window(target_hwnd)
+    def _wait_for_paste_target(
+        self, target: PasteTarget, sequence: int, deadline: float, target_seen: bool = False
+    ) -> None:
+        if not target_is_valid(target):
+            self._finish_paste("target no longer valid")
+            return
+        if sequence and clipboard_sequence() != sequence:
+            self._finish_paste("clipboard changed before paste")
+            return
 
-        fg_after = 0
-        try:
-            if sys.platform == "win32":
-                import ctypes
-                fg_after = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-        except Exception:
-            pass
-        self._paste_log(
-            f"activate target=0x{target_hwnd:x} success={activated} "
-            f"fg_now=0x{fg_after:x} title={window_title(fg_after)!r}"
+        foreground = foreground_window()
+        if not target_is_foreground(target, foreground):
+            if target_seen or (foreground and foreground != int(self.main_window.winId())):
+                self._finish_paste("foreground changed before paste")
+                return
+            blocked_by = "target did not become foreground"
+        else:
+            target_seen = True
+            focus, menu_active = current_focus_and_menu(foreground)
+            if menu_active or modifier_keys_down():
+                blocked_by = "menu active or modifier held"
+            else:
+                # 子にフォーカスがあれば、そのまま使う。トップレベルの親に残ったときだけ戻す。
+                if target.focus_hwnd and focus in (0, foreground) and foreground == target.hwnd:
+                    restore_child_focus(target, foreground)
+                    focus, menu_active = current_focus_and_menu(foreground)
+                if (
+                    not menu_active
+                    and not modifier_keys_down()
+                    and focus_is_ready(target, foreground, focus)
+                ):
+                    if foreground_window() != foreground:
+                        self._finish_paste("foreground changed before SendInput")
+                        return
+                    if sequence and clipboard_sequence() != sequence:
+                        self._finish_paste("clipboard changed before SendInput")
+                        return
+                    sent = send_paste()
+                    self._finish_paste(
+                        f"send_input={sent}/4 foreground_class={window_class(foreground)!r} "
+                        f"focus_class={window_class(focus)!r}"
+                    )
+                    if sent == 4:
+                        self.main_window.hide()
+                    return
+                blocked_by = f"focus not ready focus_class={window_class(focus)!r}"
+
+        if time.monotonic() >= deadline:
+            self._finish_paste(blocked_by)
+            return
+        QTimer.singleShot(
+            _PASTE_RETRY_MS, lambda: self._wait_for_paste_target(target, sequence, deadline, target_seen)
         )
 
-        QTimer.singleShot(80, self._send_paste_keystroke)
+    def _finish_paste(self, result: str) -> None:
+        self._paste_pending = False
+        self._paste_log(result)
 
     def _paste_log(self, message: str) -> None:
         """貼り付け関連のデバッグログを書き出す。"""
@@ -181,24 +245,6 @@ class Application:
                 f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
         except Exception:
             pass
-
-    def _send_paste_keystroke(self) -> None:
-        """Win32 API で Ctrl+V を送信する。"""
-        if sys.platform != "win32":
-            return
-        try:
-            import ctypes
-
-            VK_CONTROL = 0x11
-            VK_V = 0x56
-            KEYEVENTF_KEYUP = 0x0002
-            user32 = ctypes.windll.user32
-            user32.keybd_event(VK_CONTROL, 0, 0, 0)
-            user32.keybd_event(VK_V, 0, 0, 0)
-            user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-            user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-        except Exception as exc:
-            print(f"貼り付け送信に失敗: {exc}")
 
     def _on_history_added(self, history_id: int) -> None:
         """履歴追加時"""

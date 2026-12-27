@@ -2,7 +2,7 @@
 ; Inno Setup 6 Script
 
 #define MyAppName "Coppy"
-#define MyAppVersion "1.2.4"
+#define MyAppVersion "1.2.5"
 #define MyAppPublisher "sayasaya8039"
 #define MyAppURL "https://github.com/sayasaya8039/Clipboard_history_AI"
 #define MyAppExeName "coppy.exe"
