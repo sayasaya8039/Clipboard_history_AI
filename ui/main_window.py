@@ -27,6 +27,7 @@ from database import (
     get_history,
     get_setting,
     list_snippets,
+    move_snippet,
     toggle_favorite,
     toggle_snippet_favorite,
     update_snippet,
@@ -76,6 +77,10 @@ class MainWindow(QMainWindow):
         self._active_tab = "history"
         self._selected_history_id: str | None = None
         self._selected_snippet_id: str | None = None
+        self._snippet_view_filtered = False
+        self._snippet_move_bounds = (False, False)
+        self._snippet_drag_active = False
+        self._refresh_after_snippet_drag = False
         self._manual_history_items: list[dict[str, Any]] = []
         self._history_seed = build_history_samples()
 
@@ -121,6 +126,10 @@ class MainWindow(QMainWindow):
 
         self._search = SearchField()
         content_layout.addWidget(self._search)
+        self._snippet_reorder_hint = QLabel("検索中は並び替えできません")
+        self._snippet_reorder_hint.setObjectName("footerText")
+        self._snippet_reorder_hint.hide()
+        content_layout.addWidget(self._snippet_reorder_hint)
 
         self._list_scroll = QScrollArea()
         self._list_scroll.setObjectName("listScroll")
@@ -190,6 +199,7 @@ class MainWindow(QMainWindow):
         self._snippet_detail.delete_requested.connect(self._delete_selected_snippet)
         self._snippet_detail.edit_requested.connect(self._edit_selected_snippet)
         self._snippet_detail.favorite_requested.connect(self._toggle_selected_snippet_favorite)
+        self._snippet_detail.move_requested.connect(self._move_selected_snippet)
 
     def _on_tab_changed(self, tab: str) -> None:
         self._active_tab = tab
@@ -197,10 +207,16 @@ class MainWindow(QMainWindow):
 
     def _on_search_changed(self, text: str) -> None:
         self._search_query = text
+        if self._active_tab == "snippets":
+            self._sync_snippet_reorder_controls()
         self._search_timer.start(220)
 
     def _refresh_visible_content(self) -> None:
+        if self._snippet_drag_active:
+            self._refresh_after_snippet_drag = True
+            return
         if self._active_tab == "history":
+            self._snippet_reorder_hint.hide()
             self._refresh_history_view()
             self._detail_stack.setCurrentWidget(self._history_detail)
         else:
@@ -222,6 +238,9 @@ class MainWindow(QMainWindow):
         self._refresh_snippet_view()
 
     def _refresh_history_view(self) -> None:
+        if self._snippet_drag_active:
+            self._refresh_after_snippet_drag = True
+            return
         items = self._filter_history_items(self._history_items())
         if not any(str(item["id"]) == self._selected_history_id for item in items):
             self._selected_history_id = str(items[0]["id"]) if items else None
@@ -232,14 +251,27 @@ class MainWindow(QMainWindow):
         self._history_detail.set_item(selected)
 
     def _refresh_snippet_view(self) -> None:
+        if self._snippet_drag_active:
+            self._refresh_after_snippet_drag = True
+            return
+        self._snippet_view_filtered = bool(self._search_query.strip())
         items = self._filter_snippet_items(self._snippet_items())
         if not any(str(item["id"]) == self._selected_snippet_id for item in items):
             self._selected_snippet_id = str(items[0]["id"]) if items else None
 
         self._populate_cards(items, self._selected_snippet_id, kind="snippet")
         self._count_label.setText(f"{len(items)} 定型文")
-        selected = next((item for item in items if str(item["id"]) == self._selected_snippet_id), None)
+        index = next((index for index, item in enumerate(items) if item["id"] == self._selected_snippet_id), None)
+        selected = items[index] if index is not None else None
         self._snippet_detail.set_item(selected)
+        self._snippet_move_bounds = (False, False)
+        if index is not None:
+            favorite = selected["favorite"]
+            self._snippet_move_bounds = (
+                index > 0 and items[index - 1]["favorite"] == favorite,
+                index + 1 < len(items) and items[index + 1]["favorite"] == favorite,
+            )
+        self._sync_snippet_reorder_controls()
 
     def _populate_cards(
         self,
@@ -262,6 +294,9 @@ class MainWindow(QMainWindow):
         for item in items:
             card = HistoryCard(item) if kind == "history" else SnippetCard(item)
             card.clicked.connect(self._on_card_clicked)
+            if isinstance(card, SnippetCard):
+                card.drag_started.connect(self._on_snippet_drag_started)
+                card.drag_finished.connect(self._on_snippet_drag_finished)
             card.set_selected(str(item.get("id")) == selected_id)
             self._list_layout.addWidget(card)
 
@@ -285,9 +320,57 @@ class MainWindow(QMainWindow):
         return self._sort_by_timestamp(items, "created_at")
 
     def _snippet_items(self) -> list[dict[str, Any]]:
-        rows = list_snippets()
-        items = [self._normalize_snippet_row(row) for row in rows]
-        return self._sort_by_timestamp(items, "created_at")
+        return [self._normalize_snippet_row(row) for row in list_snippets()]
+
+    def _can_reorder_snippets(self) -> bool:
+        return self._active_tab == "snippets" and not self._search_query.strip() and not self._snippet_view_filtered
+
+    def _sync_snippet_reorder_controls(self) -> None:
+        searching = bool(self._search_query.strip()) or self._snippet_view_filtered
+        enabled = self._can_reorder_snippets()
+        self._snippet_reorder_hint.setVisible(searching)
+        up, down = self._snippet_move_bounds
+        self._snippet_detail.set_reorder_controls(enabled and up, enabled and down, searching=searching)
+        for index in range(self._list_layout.count()):
+            card = self._list_layout.itemAt(index).widget()
+            if isinstance(card, SnippetCard):
+                card.set_reorder_enabled(enabled)
+
+    def _move_selected_snippet(self, direction: int) -> None:
+        if not self._can_reorder_snippets() or self._snippet_drag_active or self._selected_snippet_id is None:
+            return
+        item_id = self._selected_snippet_id
+        storage_id = self._extract_storage_id(item_id, "db-snippet-")
+        if storage_id is not None and move_snippet(storage_id, direction=direction):
+            self._refresh_after_snippet_move(item_id)
+
+    def _on_snippet_drag_started(self) -> None:
+        self._snippet_drag_active = True
+
+    def _on_snippet_drag_finished(self, item_id: str, destination: tuple[str, bool] | None) -> None:
+        self._snippet_drag_active = False
+        refresh = self._refresh_after_snippet_drag
+        self._refresh_after_snippet_drag = False
+        if destination is not None and self._can_reorder_snippets():
+            target, after = destination
+            source_id = self._extract_storage_id(item_id, "db-snippet-")
+            target_id = self._extract_storage_id(target, "db-snippet-")
+            if source_id is not None and target_id is not None:
+                if move_snippet(source_id, target_id=target_id, after=after):
+                    self._refresh_after_snippet_move(item_id)
+                    return
+        if refresh:
+            self._refresh_visible_content()
+
+    def _refresh_after_snippet_move(self, item_id: str) -> None:
+        self._selected_snippet_id = item_id
+        self._refresh_snippet_view()
+        self._list_layout.activate()
+        for index in range(self._list_layout.count()):
+            card = self._list_layout.itemAt(index).widget()
+            if isinstance(card, SnippetCard) and card.item_id == item_id:
+                self._list_scroll.ensureWidgetVisible(card, 0, 0)
+                break
 
     def _filter_history_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         query = self._search_query.strip().lower()

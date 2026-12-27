@@ -230,6 +230,7 @@ class SnippetDetailPanel(QFrame):
     delete_requested = pyqtSignal()
     edit_requested = pyqtSignal()
     favorite_requested = pyqtSignal()
+    move_requested = pyqtSignal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -320,7 +321,12 @@ class SnippetDetailPanel(QFrame):
         footer.setObjectName("detailFooter")
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(24, 12, 24, 12)
-        footer_layout.addWidget(QLabel(" "))
+        self._move_up_button = _make_button("上へ", "同じグループ内で上に移動")
+        self._move_up_button.clicked.connect(lambda: self.move_requested.emit(-1))
+        footer_layout.addWidget(self._move_up_button)
+        self._move_down_button = _make_button("下へ", "同じグループ内で下に移動")
+        self._move_down_button.clicked.connect(lambda: self.move_requested.emit(1))
+        footer_layout.addWidget(self._move_down_button)
         footer_layout.addStretch(1)
 
         self._footer_label = QLabel("")
@@ -343,6 +349,7 @@ class SnippetDetailPanel(QFrame):
         self._meta_frame.setVisible(False)
         self._set_tags([])
         self._toggle_controls(False)
+        self.set_reorder_controls(False, False, searching=False)
         self._set_content_widget(self._empty_widget("定型文を選択してください"))
 
     def set_item(self, item: dict[str, Any] | None) -> None:
@@ -371,6 +378,13 @@ class SnippetDetailPanel(QFrame):
         self._set_tags(tags)
         self._meta_frame.setVisible(bool(description or tags))
         self._set_content_widget(self._build_content_widget(str(item.get("content") or "")))
+
+    def set_reorder_controls(self, can_move_up: bool, can_move_down: bool, *, searching: bool) -> None:
+        self._move_up_button.setEnabled(can_move_up)
+        self._move_down_button.setEnabled(can_move_down)
+        reason = "検索中は並び替えできません"
+        self._move_up_button.setToolTip(reason if searching else "同じグループ内で上に移動")
+        self._move_down_button.setToolTip(reason if searching else "同じグループ内で下に移動")
 
     def _toggle_controls(self, enabled: bool) -> None:
         self._favorite_button.setEnabled(enabled)

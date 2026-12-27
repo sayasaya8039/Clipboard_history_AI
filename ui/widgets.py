@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QMimeData, QPoint, Qt, pyqtSignal
 from PyQt6.QtCore import QTimer
-from PyQt6.QtGui import QFont, QFontMetrics, QPixmap, QTextLayout, QTextOption
+from PyQt6.QtGui import QDrag, QFont, QFontMetrics, QPixmap, QTextLayout, QTextOption
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -509,12 +510,90 @@ class HistoryCard(BaseCard):
 class SnippetCard(BaseCard):
     """定型文一覧のカード。"""
 
+    drag_started = pyqtSignal()
+    drag_finished = pyqtSignal(str, object)
+    _DRAG_FORMAT = "application/x-coppy-snippet"
+
     def __init__(self, item: dict[str, Any], parent: Optional[QWidget] = None):
         super().__init__(str(item.get("id")), parent)
         self.setObjectName("snippetCard")
         self._item = item
+        self._press_position: QPoint | None = None
+        self._drop_destination: tuple[str, bool] | None = None
         self._build_ui()
         self.update_item(item)
+
+    def set_reorder_enabled(self, enabled: bool) -> None:
+        self.setAcceptDrops(enabled)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._press_position = event.position().toPoint()
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        pressed = self._press_position is not None
+        self._press_position = None
+        if pressed and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit(self.item_id)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_position is None or not event.buttons() & Qt.MouseButton.LeftButton:
+            return
+        distance = (event.position().toPoint() - self._press_position).manhattanLength()
+        if distance < QApplication.startDragDistance():
+            return
+        self._press_position = None
+        if not self.acceptDrops():
+            return
+
+        mime = QMimeData()
+        mime.setData(self._DRAG_FORMAT, b"1")
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        self._drop_destination = None
+        self.drag_started.emit()
+        action = Qt.DropAction.IgnoreAction
+        try:
+            action = drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            destination = self._drop_destination
+            self._drop_destination = None
+            self.drag_finished.emit(self.item_id, destination if action == Qt.DropAction.MoveAction else None)
+
+    def _accept_snippet_drag(self, event) -> bool:
+        source = event.source()
+        if (
+            self.acceptDrops()
+            and isinstance(source, SnippetCard)
+            and source is not self
+            and source.acceptDrops()
+            and source.parentWidget() is self.parentWidget()
+            and source._item.get("favorite") == self._item.get("favorite")
+            and event.mimeData().hasFormat(self._DRAG_FORMAT)
+        ):
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+            return True
+        event.ignore()
+        return False
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        self._accept_snippet_drag(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        self._accept_snippet_drag(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if self._accept_snippet_drag(event):
+            after = event.position().y() >= self.height() / 2
+            event.source()._drop_destination = (self.item_id, after)
 
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)

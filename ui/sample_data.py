@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from datetime_utils import parse_datetime
+
 
 def normalize_preview(text: str, limit: int = 96) -> str:
     """1 行プレビュー用に空白と改行を整形する。"""
@@ -40,36 +42,6 @@ def format_japanese_datetime(value: datetime | str) -> str:
         return ""
 
     return f"{dt.year}年{dt.month}月{dt.day}日 {dt:%H:%M:%S}"
-
-
-def parse_datetime(value: datetime | str | None) -> datetime | None:
-    """DB 文字列または datetime を datetime に変換する。"""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value
-
-    text = str(value).strip()
-    if not text:
-        return None
-
-    try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        pass
-
-    for fmt in (
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S",
-        "%Y/%m/%d %H:%M",
-    ):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-
-    return None
 
 
 def build_history_samples(reference: datetime | None = None) -> list[dict[str, Any]]:

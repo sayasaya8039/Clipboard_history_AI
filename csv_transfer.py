@@ -3,18 +3,16 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
 from database import (
     add_history,
-    clear_all_snippets,
-    create_snippet,
-    find_snippet_by_name_and_content,
     get_all_history,
     history_entry_exists,
+    import_snippet_rows,
     list_snippets,
-    update_snippet,
 )
 
 _HISTORY_HEADERS = [
@@ -141,47 +139,32 @@ def import_snippets_csv(
     clear_existing: bool = False,
 ) -> ImportResult:
     """定型文 CSV を取り込む。"""
-    source = Path(path)
-    added_count = 0
-    updated_count = 0
+    rows = []
     skipped_count = 0
-    cleared_count = clear_all_snippets() if clear_existing else 0
-    with source.open("r", encoding=encoding, newline="") as handle:
-        reader = csv.DictReader(handle)
-        _validate_headers(reader.fieldnames, _SNIPPET_HEADERS)
-        for row in reader:
-            normalized = {key: (row.get(key) or "").strip() for key in _SNIPPET_HEADERS}
-            if not normalized["name"] or not normalized["content"]:
-                skipped_count += 1
-                continue
+    try:
+        with Path(path).open("r", encoding=encoding, newline="") as handle:
+            reader = csv.DictReader(handle, strict=True)
+            _validate_headers(reader.fieldnames, _SNIPPET_HEADERS)
+            for row in reader:
+                normalized = {key: (row.get(key) or "").strip() for key in _SNIPPET_HEADERS}
+                if not normalized["name"] or not normalized["content"]:
+                    skipped_count += 1
+                    continue
+                rows.append({
+                    "name": normalized["name"],
+                    "content": normalized["content"],
+                    "description": normalized["description"] or None,
+                    "tags": [tag.strip() for tag in normalized["tags"].split(",") if tag.strip()],
+                    "favorite": _is_truthy_csv(normalized["favorite"]),
+                    "created_at": normalized["created_at"] or None,
+                })
+    except csv.Error as exc:
+        raise ValueError("定型文 CSV の形式が正しくありません。") from exc
 
-            tags = [tag.strip() for tag in normalized["tags"].split(",") if tag.strip()]
-            existing = find_snippet_by_name_and_content(normalized["name"], normalized["content"])
-            if existing is None:
-                create_snippet(
-                    name=normalized["name"],
-                    content=normalized["content"],
-                    description=normalized["description"] or None,
-                    tags=tags,
-                    favorite=_is_truthy_csv(normalized["favorite"]),
-                    created_at=normalized["created_at"] or None,
-                )
-                added_count += 1
-                continue
-
-            updated = update_snippet(
-                int(existing["id"]),
-                name=normalized["name"],
-                content=normalized["content"],
-                description=normalized["description"] or None,
-                tags=tags,
-                favorite=_is_truthy_csv(normalized["favorite"]),
-                created_at=normalized["created_at"] or None,
-            )
-            if updated:
-                updated_count += 1
-            else:
-                skipped_count += 1
+    try:
+        added_count, updated_count, cleared_count = import_snippet_rows(rows, clear_existing=clear_existing)
+    except sqlite3.Error as exc:
+        raise ValueError("定型文を保存できなかったため、取り込み前の状態に戻しました。") from exc
     return ImportResult(
         added_count=added_count,
         updated_count=updated_count,

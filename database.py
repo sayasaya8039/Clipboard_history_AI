@@ -1,10 +1,14 @@
 """データベース操作モジュール"""
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from typing import Optional
 from pathlib import Path
 
 from config import DATABASE_PATH
+from datetime_utils import parse_datetime
 
+_SNIPPET_GROUP = "(COALESCE(favorite, 0) <> 0)"
 _LEGACY_SETTING_KEYS = ("ai_provider", "openai_api_key", "gemini_api_key")
 
 
@@ -17,59 +21,77 @@ def get_connection() -> sqlite3.Connection:
 
 def init_database() -> None:
     """データベースを初期化"""
-    conn = get_connection()
-    cursor = conn.cursor()
+    with closing(get_connection()) as conn, conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
 
-    # 履歴テーブル
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS clipboard_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content_type TEXT NOT NULL,
-            content TEXT,
-            image_path TEXT,
-            content_hash TEXT NOT NULL UNIQUE,
-            category TEXT NOT NULL,
-            is_favorite BOOLEAN DEFAULT FALSE,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        # 履歴テーブル
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS clipboard_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_type TEXT NOT NULL,
+                content TEXT,
+                image_path TEXT,
+                content_hash TEXT NOT NULL UNIQUE,
+                category TEXT NOT NULL,
+                is_favorite BOOLEAN DEFAULT FALSE,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        _ensure_column(cursor, "clipboard_history", "app", "TEXT")
+
+        # インデックス作成
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_category ON clipboard_history(category)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON clipboard_history(created_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_is_favorite ON clipboard_history(is_favorite)")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS snippets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                description TEXT,
+                tags TEXT NOT NULL DEFAULT '',
+                favorite BOOLEAN DEFAULT FALSE,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                sort_order INTEGER
+            )
+        """)
+        _ensure_column(cursor, "snippets", "sort_order", "INTEGER")
+        for favorite in (False, True):
+            missing = cursor.execute(
+                f"""SELECT id, created_at FROM snippets WHERE {_SNIPPET_GROUP} = ? AND sort_order IS NULL""", (favorite,)
+            ).fetchall()
+            if missing:
+                missing.sort(key=_legacy_snippet_order, reverse=True)
+                start = _next_snippet_order(cursor, favorite, append=True)
+                cursor.executemany(
+                    "UPDATE snippets SET sort_order = ? WHERE id = ?",
+                    [(start + position, row["id"]) for position, row in enumerate(missing)],
+                )
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_snippets_created_at ON snippets(created_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_snippets_name_content ON snippets(name, content)")
+
+        # 設定テーブル
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        # 使われなくなった AI 関連設定は起動時に掃除する。
+        cursor.executemany(
+            "DELETE FROM settings WHERE key = ?",
+            [(key,) for key in _LEGACY_SETTING_KEYS],
         )
-    """)
-    _ensure_column(cursor, "clipboard_history", "app", "TEXT")
 
-    # インデックス作成
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_category ON clipboard_history(category)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON clipboard_history(created_at)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_history(content_hash)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_is_favorite ON clipboard_history(is_favorite)")
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS snippets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            content TEXT NOT NULL,
-            description TEXT,
-            tags TEXT NOT NULL DEFAULT '',
-            favorite BOOLEAN DEFAULT FALSE,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_snippets_created_at ON snippets(created_at)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_snippets_name_content ON snippets(name, content)")
-
-    # 設定テーブル
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    # 使われなくなった AI 関連設定は起動時に掃除する。
-    cursor.executemany(
-        "DELETE FROM settings WHERE key = ?",
-        [(key,) for key in _LEGACY_SETTING_KEYS],
-    )
-
-    conn.commit()
-    conn.close()
+def _legacy_snippet_order(row: sqlite3.Row) -> tuple[bool, datetime, int]:
+    created_at = parse_datetime(row["created_at"])
+    if created_at is not None and created_at.tzinfo is not None:
+        created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return created_at is not None, created_at or datetime.min, row["id"]
 
 
 def _ensure_column(cursor: sqlite3.Cursor, table: str, column: str, column_type: str) -> None:
@@ -343,10 +365,18 @@ def list_snippets() -> list[dict]:
     """定型文を取得"""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM snippets ORDER BY created_at DESC")
+    cursor.execute(f"SELECT * FROM snippets ORDER BY {_SNIPPET_GROUP} DESC, sort_order, id DESC")
     rows = cursor.fetchall()
     conn.close()
     return [_normalize_snippet_row(dict(row)) for row in rows]
+
+
+def _next_snippet_order(cursor: sqlite3.Cursor, favorite: bool, *, append: bool) -> int:
+    aggregate = "MAX" if append else "MIN"
+    current = cursor.execute(
+        f"SELECT {aggregate}(sort_order) FROM snippets WHERE {_SNIPPET_GROUP} = ?", (favorite,)
+    ).fetchone()[0]
+    return 0 if current is None else current + (1 if append else -1)
 
 
 def create_snippet(
@@ -357,27 +387,22 @@ def create_snippet(
     favorite: bool = False,
     created_at: Optional[str] = None,
 ) -> int:
-    """定型文を追加"""
-    conn = get_connection()
-    cursor = conn.cursor()
+    """定型文をグループの先頭に追加する。"""
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _insert_snippet(conn.cursor(), name, content, description, tags, favorite, created_at, append=False)
+
+
+def _insert_snippet(cursor, name, content, description, tags, favorite, created_at, *, append):
+    order = _next_snippet_order(cursor, bool(favorite), append=append)
     cursor.execute(
         """
-        INSERT INTO snippets (name, content, description, tags, favorite, created_at)
-        VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        INSERT INTO snippets (name, content, description, tags, favorite, created_at, sort_order)
+        VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?)
         """,
-        (
-            name,
-            content,
-            description,
-            _serialize_tags(tags),
-            bool(favorite),
-            created_at,
-        ),
+        (name, content, description, _serialize_tags(tags), bool(favorite), created_at, order),
     )
-    conn.commit()
-    snippet_id = cursor.lastrowid
-    conn.close()
-    return snippet_id
+    return cursor.lastrowid
 
 
 def update_snippet(
@@ -389,34 +414,93 @@ def update_snippet(
     favorite: bool = False,
     created_at: Optional[str] = None,
 ) -> bool:
-    """定型文を更新"""
-    conn = get_connection()
-    cursor = conn.cursor()
+    """定型文を更新し、お気に入りの所属を変更した場合だけ順位を更新する。"""
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _update_snippet(
+            conn.cursor(), snippet_id, name, content, description, tags, favorite, created_at,
+            append_on_group_change=False,
+        )
+
+
+def _update_snippet(
+    cursor, snippet_id, name, content, description, tags, favorite, created_at, *, append_on_group_change
+):
+    row = cursor.execute("SELECT favorite, sort_order FROM snippets WHERE id = ?", (snippet_id,)).fetchone()
+    if row is None:
+        return False
+
+    favorite = bool(favorite)
+    order = row["sort_order"]
+    if bool(row["favorite"]) != favorite:
+        order = _next_snippet_order(cursor, favorite, append=append_on_group_change)
     cursor.execute(
         """
         UPDATE snippets
-        SET name = ?,
-            content = ?,
-            description = ?,
-            tags = ?,
-            favorite = ?,
-            created_at = COALESCE(?, created_at)
+        SET name = ?, content = ?, description = ?, tags = ?, favorite = ?,
+            created_at = COALESCE(?, created_at), sort_order = ?
         WHERE id = ?
         """,
-        (
-            name,
-            content,
-            description,
-            _serialize_tags(tags),
-            bool(favorite),
-            created_at,
-            snippet_id,
-        ),
+        (name, content, description, _serialize_tags(tags), favorite, created_at, order, snippet_id),
     )
-    affected = cursor.rowcount
-    conn.commit()
-    conn.close()
-    return affected > 0
+    return True
+
+
+def import_snippet_rows(rows: list[dict], *, clear_existing: bool) -> tuple[int, int, int]:
+    """検証済みの行を、必要なら全削除と同じトランザクションで反映する。"""
+    with closing(get_connection()) as conn, conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cleared_count = cursor.execute("DELETE FROM snippets").rowcount if clear_existing else 0
+        added_count = 0
+        updated_count = 0
+        for row in rows:
+            existing = _find_snippet(cursor, row["name"], row["content"])
+            if existing is None:
+                _insert_snippet(cursor, **row, append=True)
+                added_count += 1
+            else:
+                _update_snippet(cursor, existing["id"], **row, append_on_group_change=True)
+                updated_count += 1
+        return added_count, updated_count, cleared_count
+
+
+def move_snippet(
+    snippet_id: int, *, direction: int = 0, target_id: int | None = None, after: bool = False
+) -> bool:
+    """同じ所属の中で、隣の位置または指定カードの前後に移動する。"""
+    if (target_id is None and direction not in (-1, 1)) or (target_id is not None and direction):
+        raise ValueError("上下の移動方向かドロップ先を指定してください")
+
+    with closing(get_connection()) as conn, conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute("SELECT favorite FROM snippets WHERE id = ?", (snippet_id,)).fetchone()
+        if row is None:
+            return False
+
+        ids = [
+            item["id"] for item in cursor.execute(
+                f"SELECT id FROM snippets WHERE {_SNIPPET_GROUP} = ? ORDER BY sort_order, id DESC",
+                (bool(row["favorite"]),),
+            )
+        ]
+        current = ids.index(snippet_id)
+        if target_id is None:
+            destination = current + direction
+            if not 0 <= destination < len(ids):
+                return False
+        else:
+            if target_id == snippet_id or target_id not in ids:
+                return False
+            target = ids.index(target_id)
+            destination = target + int(after) - int(current < target)
+            if current == destination:
+                return False
+
+        ids.insert(destination, ids.pop(current))
+        cursor.executemany("UPDATE snippets SET sort_order = ? WHERE id = ?", enumerate(ids))
+        return True
 
 
 def delete_snippet(snippet_id: int) -> bool:
@@ -442,30 +526,31 @@ def clear_all_snippets() -> int:
 
 
 def toggle_snippet_favorite(snippet_id: int) -> bool:
-    """定型文のお気に入り状態をトグル"""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE snippets SET favorite = NOT favorite WHERE id = ?",
-        (snippet_id,),
-    )
-    affected = cursor.rowcount
-    conn.commit()
-    conn.close()
-    return affected > 0
+    """お気に入りを切り替え、移動先グループの先頭に置く。"""
+    with closing(get_connection()) as conn, conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute("SELECT favorite FROM snippets WHERE id = ?", (snippet_id,)).fetchone()
+        if row is None:
+            return False
+        favorite = not bool(row["favorite"])
+        order = _next_snippet_order(cursor, favorite, append=False)
+        cursor.execute("UPDATE snippets SET favorite = ?, sort_order = ? WHERE id = ?", (favorite, order, snippet_id))
+        return True
 
 
 def find_snippet_by_name_and_content(name: str, content: str) -> Optional[dict]:
     """名前と内容で定型文を検索"""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT * FROM snippets WHERE name = ? AND content = ? LIMIT 1",
+    with closing(get_connection()) as conn:
+        row = _find_snippet(conn.cursor(), name, content)
+        return _normalize_snippet_row(dict(row)) if row else None
+
+
+def _find_snippet(cursor: sqlite3.Cursor, name: str, content: str) -> sqlite3.Row | None:
+    return cursor.execute(
+        "SELECT * FROM snippets WHERE name = ? AND content = ? ORDER BY id LIMIT 1",
         (name, content),
-    )
-    row = cursor.fetchone()
-    conn.close()
-    return _normalize_snippet_row(dict(row)) if row else None
+    ).fetchone()
 
 
 def _serialize_tags(tags: Optional[list[str]]) -> str:
