@@ -95,6 +95,7 @@ def _user32():
         "SetFocus": (w.HWND, w.HWND),
         "GetAsyncKeyState": (w.SHORT, ctypes.c_int),
         "GetClipboardSequenceNumber": (w.DWORD,),
+        "GetOpenClipboardWindow": (w.HWND,),
         "SendInput": (w.UINT, w.UINT, ctypes.POINTER(_Input), ctypes.c_int),
     }
     for name, (restype, *argtypes) in signatures.items():
@@ -334,6 +335,10 @@ def restore_child_focus(target: PasteTarget, foreground: int) -> None:
 
 def clipboard_sequence() -> int:
     return int(_user32().GetClipboardSequenceNumber())
+
+
+def clipboard_has_open_window() -> bool:
+    return bool(_user32().GetOpenClipboardWindow())
 
 
 def modifier_keys_down() -> bool:

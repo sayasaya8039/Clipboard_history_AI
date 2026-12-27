@@ -162,6 +162,7 @@ class PasteDeliveryTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         defaults = {
             "activate_window": True, "target_is_valid": True, "target_is_foreground": True,
+            "clipboard_has_open_window": False,
             "foreground_window": 10, "clipboard_sequence": 44, "modifier_keys_down": False,
             "current_focus_and_menu": (11, False), "focus_belongs_to_window": True,
             "focus_is_ready": True, "send_paste": 4,
@@ -263,3 +264,37 @@ class PasteDeliveryTests(unittest.TestCase):
         self.api["send_paste"].assert_not_called()
         self.assertIn("paste timed out", self.app._paste_log.call_args.args[0])
         self.assertFalse(self.app._paste_pending)
+
+    def test_waits_for_open_clipboard_to_be_released_then_holds_monitor(self) -> None:
+        self.api["clipboard_has_open_window"].return_value = True
+        self.app._on_paste_requested("text", "test", "")
+        self.assertEqual(
+            [call[0] for call in self.app.monitor.method_calls[:2]],
+            ["pause_reads", "copy_to_clipboard"],
+        )
+        self.advance(main._PASTE_READY_SECONDS + 0.01)
+        self.api["send_paste"].assert_not_called()
+        self.app.monitor.resume_reads.assert_not_called()
+
+        self.api["clipboard_has_open_window"].return_value = False
+        self.advance(0.025)
+        self.api["send_paste"].assert_called_once()
+        self.app.monitor.resume_reads.assert_called_once_with(delay_ms=1000)
+        self.assertIn("clipboard_busy_seen=True", self.app._paste_log.call_args.args[0])
+
+    def test_copy_failure_releases_monitor(self) -> None:
+        self.app.monitor.copy_to_clipboard.return_value = False
+        self.app._on_paste_requested("text", "test", "")
+        self.app.monitor.pause_reads.assert_called_once()
+        self.app.monitor.resume_reads.assert_called_once_with(delay_ms=0)
+        self.api["send_paste"].assert_not_called()
+        self.assertFalse(self.app._paste_pending)
+
+    def test_open_clipboard_timeout_releases_monitor_without_sending(self) -> None:
+        self.api["clipboard_has_open_window"].return_value = True
+        self.app._on_paste_requested("text", "test", "")
+        self.advance(main._PASTE_READY_SECONDS + 0.01)
+        self.advance(main._PASTE_TIMEOUT_SECONDS)
+        self.api["send_paste"].assert_not_called()
+        self.app.monitor.resume_reads.assert_called_once_with(delay_ms=0)
+        self.assertIn("clipboard_busy_seen=True", self.app._paste_log.call_args.args[0])

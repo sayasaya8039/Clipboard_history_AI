@@ -4,10 +4,12 @@ import hashlib
 import sys
 import uuid
 from datetime import datetime
+from math import ceil
 from pathlib import Path
+from time import monotonic
 from typing import Optional
 
-from PyQt6.QtCore import QObject, pyqtSignal, QTimer, QBuffer, QIODevice
+from PyQt6.QtCore import QObject, pyqtSignal, QTimer, QBuffer, QIODevice, Qt
 from PyQt6.QtGui import QClipboard, QImage
 from PyQt6.QtWidgets import QApplication
 
@@ -27,10 +29,17 @@ class ClipboardMonitor(QObject):
         self._clipboard: Optional[QClipboard] = None
         self._last_hash: Optional[str] = None
         self._monitoring = False
+        self._reads_paused = False
+        self._resume_at = 0.0
 
         # タイマーベースの監視（クリップボードシグナルが不安定な場合のフォールバック）
         self._timer = QTimer(self)
+        self._timer.setInterval(500)
         self._timer.timeout.connect(self._check_clipboard)
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._resume_timer.timeout.connect(self._resume_reads)
 
     def start(self) -> None:
         """監視を開始"""
@@ -48,8 +57,8 @@ class ClipboardMonitor(QObject):
         # 初回チェック
         self._check_clipboard()
 
-        # タイマーでも定期的にチェック（500ms間隔）
-        self._timer.start(500)
+        if not self._reads_paused:
+            self._timer.start()
 
     def stop(self) -> None:
         """監視を停止"""
@@ -57,6 +66,9 @@ class ClipboardMonitor(QObject):
             return
 
         self._timer.stop()
+        self._resume_timer.stop()
+        self._reads_paused = False
+        self._resume_at = 0.0
 
         if self._clipboard:
             try:
@@ -66,13 +78,38 @@ class ClipboardMonitor(QObject):
 
         self._monitoring = False
 
+    def pause_reads(self) -> None:
+        """貼り付け前から、クリップボード監視による読み取りを止める。"""
+        self._reads_paused = True
+        self._resume_timer.stop()
+        self._timer.stop()
+
+    def resume_reads(self, delay_ms: int = 0) -> None:
+        """貼り付け先が読み終えるまで監視の再開を待てるようにする。"""
+        if delay_ms:
+            # 続けて貼り付けを試みても、前回送信後の待ち時間を短くしない。
+            self._resume_at = max(self._resume_at, monotonic() + delay_ms / 1000)
+        self._resume_reads()
+
+    def _resume_reads(self) -> None:
+        remaining_ms = ceil((self._resume_at - monotonic()) * 1000)
+        if self._monitoring and remaining_ms > 0:
+            self._resume_timer.start(remaining_ms)
+            return
+        self._resume_timer.stop()
+        self._reads_paused = False
+        self._resume_at = 0.0
+        if self._monitoring:
+            self._timer.start()
+            self._check_clipboard()
+
     def _on_clipboard_changed(self) -> None:
         """クリップボード変更時のコールバック"""
         self._check_clipboard()
 
     def _check_clipboard(self) -> None:
         """クリップボードの内容をチェック"""
-        if not self._clipboard:
+        if not self._monitoring or self._reads_paused or not self._clipboard:
             return
 
         mime_data = self._clipboard.mimeData()

@@ -24,6 +24,7 @@ from foreground_tracker import (
     ForegroundTracker,
     PasteTarget,
     activate_window,
+    clipboard_has_open_window,
     clipboard_sequence,
     current_focus_and_menu,
     focus_belongs_to_window,
@@ -48,12 +49,14 @@ _PASTE_RETRY_MS = 25
 _PASTE_TIMEOUT_SECONDS = 2.0
 _PASTE_READY_SECONDS = 0.2
 _PASTE_FALLBACK_SECONDS = 0.3
+_PASTE_MONITOR_RESUME_MS = 1000
 
 
 @dataclass
 class _PasteReadiness:
     target_seen: bool = False
     restore_attempted: bool = False
+    clipboard_busy_seen: bool = False
     focus_state: tuple[int, int] | None = None
     stable_since: float = 0.0
 
@@ -187,11 +190,12 @@ class Application:
             f"remembered_focus_class={window_class(target.focus_hwnd)!r}"
         )
 
+        self._paste_pending = True
+        self.monitor.pause_reads()
         if not self.monitor.copy_to_clipboard(content_type, content, image_path):
-            self._paste_log("clipboard copy failed")
+            self._finish_paste("clipboard copy failed")
             return
 
-        self._paste_pending = True
         sequence = clipboard_sequence()
         deadline = time.monotonic() + _PASTE_TIMEOUT_SECONDS
         activated = activate_window(target)
@@ -203,7 +207,10 @@ class Application:
     ) -> None:
         if time.monotonic() >= deadline:
             focus = readiness.focus_state[1] if readiness.focus_state else 0
-            self._finish_paste(f"paste timed out focus_class={window_class(focus)!r}")
+            self._finish_paste(
+                f"paste timed out focus_class={window_class(focus)!r} "
+                f"clipboard_busy_seen={readiness.clipboard_busy_seen}"
+            )
             return
         if not target_is_valid(target):
             self._finish_paste("target no longer valid")
@@ -262,17 +269,24 @@ class Application:
             readiness.focus_state = None
             return False
 
+        if clipboard_has_open_window():
+            readiness.clipboard_busy_seen = True
+            return False
+
         sent = send_paste()
         self._finish_paste(
             f"send_input={sent}/4 foreground_class={window_class(foreground)!r} "
-            f"focus_class={window_class(focus)!r} focus_fallback={fallback} stable_ms={round(stable * 1000)}"
+            f"focus_class={window_class(focus)!r} focus_fallback={fallback} stable_ms={round(stable * 1000)} "
+            f"clipboard_busy_seen={readiness.clipboard_busy_seen}",
+            resume_delay_ms=_PASTE_MONITOR_RESUME_MS,
         )
         if sent == 4:
             self.main_window.hide()
         return True
 
-    def _finish_paste(self, result: str) -> None:
+    def _finish_paste(self, result: str, *, resume_delay_ms: int = 0) -> None:
         self._paste_pending = False
+        self.monitor.resume_reads(delay_ms=resume_delay_ms)
         self._paste_log(result)
 
     def _paste_log(self, message: str) -> None:
