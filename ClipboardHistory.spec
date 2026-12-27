@@ -8,7 +8,7 @@ from pathlib import Path
 
 # アプリケーション情報
 APP_NAME = 'coppy'
-APP_VERSION = '1.2.5'
+APP_VERSION = '1.2.6'
 
 # パス設定
 base_path = Path(SPECPATH)

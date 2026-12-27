@@ -1,5 +1,4 @@
 import ctypes
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -157,10 +156,15 @@ class PasteDeliveryTests(unittest.TestCase):
         self.app.main_window.winId.return_value = 30
         self.app._paste_log = Mock()
         self.api = {}
+        self.now = 10.0
+        clock = patch.object(main.time, "monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
         defaults = {
             "activate_window": True, "target_is_valid": True, "target_is_foreground": True,
             "foreground_window": 10, "clipboard_sequence": 44, "modifier_keys_down": False,
-            "current_focus_and_menu": (11, False), "focus_is_ready": True, "send_paste": 4,
+            "current_focus_and_menu": (11, False), "focus_belongs_to_window": True,
+            "focus_is_ready": True, "send_paste": 4,
             "window_class": "TestWindow", "window_title": "Paste target",
             "restore_child_focus": None,
         }
@@ -172,11 +176,17 @@ class PasteDeliveryTests(unittest.TestCase):
         self.timer = patcher.start()
         self.addCleanup(patcher.stop)
 
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+        self.timer.call_args.args[1]()
+
     def test_uses_same_paste_path_for_text_and_image(self) -> None:
         for payload in (("text", "test text", ""), ("image", "", "fixture.png")):
             with self.subTest(payload=payload):
                 self.app._on_paste_requested(*payload)
                 self.app.monitor.copy_to_clipboard.assert_called_with(*payload)
+                self.assertTrue(self.app._paste_pending)
+                self.advance(main._PASTE_READY_SECONDS + 0.01)
                 self.assertFalse(self.app._paste_pending)
         self.assertEqual(self.api["send_paste"].call_count, 2)
         self.app.main_window.hide.assert_called()
@@ -184,38 +194,72 @@ class PasteDeliveryTests(unittest.TestCase):
         self.assertNotIn("test text", str(self.app._paste_log.call_args_list))
         self.assertNotIn("fixture.png", str(self.app._paste_log.call_args_list))
 
-    def test_defers_while_modifier_is_held_and_then_restores_child(self) -> None:
-        self.api["modifier_keys_down"].return_value = True
+    def test_waits_for_stable_focus_after_modifier_release(self) -> None:
         self.app._on_paste_requested("text", "test", "")
+        self.api["modifier_keys_down"].return_value = True
+        self.advance(0.1)
         self.api["send_paste"].assert_not_called()
         self.api["restore_child_focus"].assert_not_called()
 
         self.api["modifier_keys_down"].return_value = False
         self.api["current_focus_and_menu"].side_effect = [(10, False), (11, False)]
-        callback = self.timer.call_args.args[1]
-        callback()
+        self.advance(0.1)
         self.api["restore_child_focus"].assert_called_once_with(self.target, 10)
+        self.api["current_focus_and_menu"].side_effect = None
+        self.advance(main._PASTE_READY_SECONDS - 0.01)
+        self.api["send_paste"].assert_not_called()
+        self.advance(0.02)
+        self.api["send_paste"].assert_called_once()
+
+    def test_waits_again_if_focus_changes_during_the_stable_interval(self) -> None:
+        self.app._on_paste_requested("text", "test", "")
+        self.api["current_focus_and_menu"].return_value = (12, False)
+        self.advance(main._PASTE_READY_SECONDS - 0.01)
+        self.api["send_paste"].assert_not_called()
+        self.advance(main._PASTE_READY_SECONDS - 0.01)
+        self.api["send_paste"].assert_not_called()
+        self.advance(0.02)
         self.api["send_paste"].assert_called_once()
 
     def test_does_not_inject_if_another_window_takes_foreground(self) -> None:
-        self.api["foreground_window"].side_effect = [10, 40]
         self.app._on_paste_requested("text", "test", "")
+        self.api["foreground_window"].side_effect = [10, 40]
+        self.advance(main._PASTE_READY_SECONDS + 0.01)
         self.api["send_paste"].assert_not_called()
         self.app.main_window.hide.assert_not_called()
         self.assertFalse(self.app._paste_pending)
 
     def test_does_not_inject_if_clipboard_changes(self) -> None:
-        self.api["clipboard_sequence"].side_effect = [44, 44, 45]
         self.app._on_paste_requested("text", "test", "")
+        self.api["clipboard_sequence"].side_effect = [44, 45]
+        self.advance(main._PASTE_READY_SECONDS + 0.01)
         self.api["send_paste"].assert_not_called()
         self.assertFalse(self.app._paste_pending)
 
-    def test_timeout_does_not_send_when_focus_cannot_be_restored(self) -> None:
-        self.app._paste_pending = True
+    def test_falls_back_after_current_focus_stays_stable_for_300ms(self) -> None:
         self.api["current_focus_and_menu"].return_value = (10, False)
         self.api["focus_is_ready"].return_value = False
-        self.app._wait_for_paste_target(self.target, 44, time.monotonic() - 1)
+        self.app._on_paste_requested("text", "test", "")
+        self.advance(0.299)
         self.api["send_paste"].assert_not_called()
+        self.advance(0.002)
+        self.api["send_paste"].assert_called_once()
         self.api["restore_child_focus"].assert_called_once_with(self.target, 10)
-        self.timer.assert_not_called()
+        self.assertIn("focus_fallback=True", self.app._paste_log.call_args.args[0])
+        self.assertFalse(self.app._paste_pending)
+
+    def test_timeout_does_not_send_to_an_unrelated_focus(self) -> None:
+        self.api["current_focus_and_menu"].return_value = (40, False)
+        self.api["focus_belongs_to_window"].return_value = False
+        self.app._on_paste_requested("text", "test", "")
+        self.advance(main._PASTE_TIMEOUT_SECONDS + 0.01)
+        self.api["send_paste"].assert_not_called()
+        self.api["restore_child_focus"].assert_not_called()
+        self.assertFalse(self.app._paste_pending)
+
+    def test_expired_timer_does_not_send_even_if_focus_is_ready(self) -> None:
+        self.app._on_paste_requested("text", "test", "")
+        self.advance(2.0)
+        self.api["send_paste"].assert_not_called()
+        self.assertIn("paste timed out", self.app._paste_log.call_args.args[0])
         self.assertFalse(self.app._paste_pending)

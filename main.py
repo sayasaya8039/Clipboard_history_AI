@@ -5,6 +5,7 @@
 """
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
@@ -25,6 +26,7 @@ from foreground_tracker import (
     activate_window,
     clipboard_sequence,
     current_focus_and_menu,
+    focus_belongs_to_window,
     focus_is_ready,
     foreground_window,
     modifier_keys_down,
@@ -43,7 +45,25 @@ from ui.settings_dialog import SettingsDialog
 
 
 _PASTE_RETRY_MS = 25
-_PASTE_TIMEOUT_SECONDS = 1.5
+_PASTE_TIMEOUT_SECONDS = 2.0
+_PASTE_READY_SECONDS = 0.2
+_PASTE_FALLBACK_SECONDS = 0.3
+
+
+@dataclass
+class _PasteReadiness:
+    target_seen: bool = False
+    restore_attempted: bool = False
+    focus_state: tuple[int, int] | None = None
+    stable_since: float = 0.0
+
+    def observe(self, foreground: int, focus: int) -> float:
+        now = time.monotonic()
+        state = (foreground, focus)
+        if self.focus_state != state:
+            self.focus_state = state
+            self.stable_since = now
+        return now - self.stable_since
 
 
 class Application:
@@ -176,61 +196,80 @@ class Application:
         deadline = time.monotonic() + _PASTE_TIMEOUT_SECONDS
         activated = activate_window(target)
         self._paste_log(f"activation_requested accepted={activated}")
-        self._wait_for_paste_target(target, sequence, deadline)
+        self._wait_for_paste_target(target, sequence, deadline, _PasteReadiness())
 
     def _wait_for_paste_target(
-        self, target: PasteTarget, sequence: int, deadline: float, target_seen: bool = False
+        self, target: PasteTarget, sequence: int, deadline: float, readiness: _PasteReadiness
     ) -> None:
+        if time.monotonic() >= deadline:
+            focus = readiness.focus_state[1] if readiness.focus_state else 0
+            self._finish_paste(f"paste timed out focus_class={window_class(focus)!r}")
+            return
         if not target_is_valid(target):
             self._finish_paste("target no longer valid")
             return
         if sequence and clipboard_sequence() != sequence:
             self._finish_paste("clipboard changed before paste")
             return
-
         foreground = foreground_window()
         if not target_is_foreground(target, foreground):
-            if target_seen or (foreground and foreground != int(self.main_window.winId())):
+            if readiness.target_seen or (foreground and foreground != int(self.main_window.winId())):
                 self._finish_paste("foreground changed before paste")
                 return
-            blocked_by = "target did not become foreground"
         else:
-            target_seen = True
-            focus, menu_active = current_focus_and_menu(foreground)
-            if menu_active or modifier_keys_down():
-                blocked_by = "menu active or modifier held"
-            else:
-                # 子にフォーカスがあれば、そのまま使う。トップレベルの親に残ったときだけ戻す。
-                if target.focus_hwnd and focus in (0, foreground) and foreground == target.hwnd:
-                    restore_child_focus(target, foreground)
-                    focus, menu_active = current_focus_and_menu(foreground)
-                if (
-                    not menu_active
-                    and not modifier_keys_down()
-                    and focus_is_ready(target, foreground, focus)
-                ):
-                    if foreground_window() != foreground:
-                        self._finish_paste("foreground changed before SendInput")
-                        return
-                    if sequence and clipboard_sequence() != sequence:
-                        self._finish_paste("clipboard changed before SendInput")
-                        return
-                    sent = send_paste()
-                    self._finish_paste(
-                        f"send_input={sent}/4 foreground_class={window_class(foreground)!r} "
-                        f"focus_class={window_class(focus)!r}"
-                    )
-                    if sent == 4:
-                        self.main_window.hide()
-                    return
-                blocked_by = f"focus not ready focus_class={window_class(focus)!r}"
+            readiness.target_seen = True
+            if self._send_when_focus_stable(target, foreground, sequence, readiness):
+                return
 
-        if time.monotonic() >= deadline:
-            self._finish_paste(blocked_by)
-            return
         QTimer.singleShot(
-            _PASTE_RETRY_MS, lambda: self._wait_for_paste_target(target, sequence, deadline, target_seen)
+            _PASTE_RETRY_MS, lambda: self._wait_for_paste_target(target, sequence, deadline, readiness)
         )
+
+    def _send_when_focus_stable(
+        self, target: PasteTarget, foreground: int, sequence: int, readiness: _PasteReadiness
+    ) -> bool:
+        focus, menu_active = current_focus_and_menu(foreground)
+        if menu_active or modifier_keys_down():
+            readiness.focus_state = None
+            return False
+
+        # 元の入力欄が有効で、復帰時のフォーカスが親に残った場合だけ試す。
+        if (
+            not readiness.restore_attempted and target.focus_hwnd
+            and focus in (0, foreground) and foreground == target.hwnd
+        ):
+            readiness.restore_attempted = True
+            restore_child_focus(target, foreground)
+            focus, menu_active = current_focus_and_menu(foreground)
+
+        if menu_active or modifier_keys_down() or not focus_belongs_to_window(foreground, focus):
+            readiness.focus_state = None
+            return False
+
+        fallback = not focus_is_ready(target, foreground, focus)
+        stable = readiness.observe(foreground, focus)
+        wait_seconds = _PASTE_FALLBACK_SECONDS if fallback else _PASTE_READY_SECONDS
+        if stable < wait_seconds:
+            return False
+
+        if foreground_window() != foreground:
+            self._finish_paste("foreground changed before SendInput")
+            return True
+        if sequence and clipboard_sequence() != sequence:
+            self._finish_paste("clipboard changed before SendInput")
+            return True
+        if current_focus_and_menu(foreground) != (focus, False) or modifier_keys_down():
+            readiness.focus_state = None
+            return False
+
+        sent = send_paste()
+        self._finish_paste(
+            f"send_input={sent}/4 foreground_class={window_class(foreground)!r} "
+            f"focus_class={window_class(focus)!r} focus_fallback={fallback} stable_ms={round(stable * 1000)}"
+        )
+        if sent == 4:
+            self.main_window.hide()
+        return True
 
     def _finish_paste(self, result: str) -> None:
         self._paste_pending = False

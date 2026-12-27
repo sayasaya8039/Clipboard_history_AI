@@ -294,6 +294,10 @@ def current_focus_and_menu(foreground: int) -> tuple[int, bool]:
     return int(info.hwndFocus or 0), bool(info.flags & GUI_MENU_FLAGS)
 
 
+def focus_belongs_to_window(foreground: int, focus: int) -> bool:
+    return bool(focus and (focus == foreground or _user32().IsChild(foreground, focus)))
+
+
 def focus_is_ready(target: PasteTarget, foreground: int, focus: int) -> bool:
     if target.focus_hwnd:
         return (
@@ -301,7 +305,7 @@ def focus_is_ready(target: PasteTarget, foreground: int, focus: int) -> bool:
             and bool(_user32().IsChild(foreground, focus))
             and _thread_and_pid(focus)[0] == target.focus_thread
         )
-    return focus == foreground or bool(focus and _user32().IsChild(foreground, focus))
+    return focus_belongs_to_window(foreground, focus)
 
 
 def restore_child_focus(target: PasteTarget, foreground: int) -> None:
